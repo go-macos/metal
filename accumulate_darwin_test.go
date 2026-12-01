@@ -17,7 +17,10 @@ import (
 // exactness condition: partial sums within [-2^24, 2^24] stay exact in FP32)
 // and section VIII-D. The kernel below uses simdgroup_multiply_accumulate of
 // the Metal Shading Language Specification, section 6.8 "SIMD-Group Matrix
-// Functions" (6.8.1 load/store, 6.8.2 Table 6.10 multiply-accumulate).
+// Functions" (6.8.1 load/store, 6.8.2 Table 6.10 multiply-accumulate). Table
+// 6.10 declares ONE element type T for d, a, b and c: the float case below is
+// the spec's own form, while half and bfloat inputs with a float accumulator
+// rely on overloads of Apple's header that the spec as written does not list.
 //
 // This is a measurement of the hardware, not a benchmark. It asserts exact
 // equality with the int64 product wherever K*max|a|*max|b| <= 2^24 (every
@@ -28,11 +31,12 @@ const accKernel = `
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
-struct P { uint K; uint N; };
+struct P { uint K; uint N; uint tiles; };
 kernel void mm(device const TYPE *A [[buffer(0)]], device const TYPE *B [[buffer(1)]],
                device float *C [[buffer(2)]], constant P &p [[buffer(3)]],
                uint tid [[thread_position_in_grid]]) {
     uint sg = tid / 32;                  // one 8x8 output tile per SIMD-group
+    if (sg >= p.tiles) return;           // uniform per SIMD-group: a rounded-up group touches nothing
     uint tilesN = p.N / 8;
     uint ti = sg / tilesN, tj = sg % tilesN;
     simdgroup_matrix<float,8,8> acc = make_filled_simdgroup_matrix<float,8,8>(0.0f);
@@ -45,7 +49,7 @@ kernel void mm(device const TYPE *A [[buffer(0)]], device const TYPE *B [[buffer
     simdgroup_store(acc, C, p.N, ulong2(tj * 8, ti * 8));
 }`
 
-type accParams struct{ K, N uint32 }
+type accParams struct{ K, N, Tiles uint32 }
 
 const (
 	accM    = 16 // 2 x 2 output tiles, so tile indexing is tested too
@@ -181,8 +185,8 @@ func (r *accRunner) multiply(t *testing.T, a, b []int, K int) []float32 {
 	for i, v := range b {
 		r.ty.put(mb[i*r.ty.size:], v)
 	}
-	p := accParams{uint32(K), accN}
 	tiles := (accM / 8) * (accN / 8)
+	p := accParams{uint32(K), accN, uint32(tiles)}
 	if err := r.d.Run(func(e *Encoder) {
 		e.Use(r.pipe)
 		e.Buffer(0, ba)
@@ -234,7 +238,10 @@ func accRunnerFor(t *testing.T, d *Device, ty accType) *accRunner {
 	t.Helper()
 	lib, err := d.Compile(strings.ReplaceAll(accKernel, "TYPE", ty.msl))
 	if err != nil {
-		t.Skipf("%s: the kernel does not compile on this GPU/OS: %v", ty.name, err)
+		if ty.name == "float" { // the spec's own form must compile
+			t.Fatalf("%s: the kernel does not compile: %v", ty.name, err)
+		}
+		t.Skipf("%s: the kernel does not compile on this GPU/OS (overload outside the spec): %v", ty.name, err)
 	}
 	t.Cleanup(lib.Close)
 	pipe, err := lib.Pipeline("mm")
@@ -251,48 +258,39 @@ func TestSimdgroupMatrixAccumulatesSmallIntegersExactly(t *testing.T) {
 	for _, ty := range accTypes {
 		t.Run(ty.name, func(t *testing.T) {
 			r := accRunnerFor(t, d, ty)
-			var maxExact int64 // largest K*m^2 seen exact over all runs
-			for _, pat := range accPatterns {
-				rng := rand.New(rand.NewSource(20261201))
-				var report []string
-				for _, m := range ty.mags {
-					if m > ty.maxMag {
-						continue
+			firstBad := map[string]string{} // "pattern m=.." -> first inexact K beyond the bound
+			var order []string
+			accEach(ty, func(c accCase) {
+				got := r.multiply(t, c.a, c.b, c.K)
+				bad, at := accMismatches(got, accTruth(c.a, c.b, c.K))
+				if c.bound() <= exact24 {
+					if bad != 0 {
+						t.Errorf("%s %s m=%d K=%d bound=%d <= 2^24: %d/%d entries inexact (first at %d: got %v)",
+							ty.name, c.pat, c.m, c.K, c.bound(), bad, len(got), at, got[at])
 					}
-					firstBad := -1
-					for _, K := range accKs(m) {
-						a, b := pat.gen(rng, m, K)
-						got := r.multiply(t, a, b, K)
-						bad, at := accMismatches(got, accTruth(a, b, K))
-						bound := int64(K) * int64(m) * int64(m)
-						if bound <= exact24 {
-							if bad != 0 {
-								t.Errorf("%s %s m=%d K=%d bound=%d <= 2^24: %d/%d entries inexact (first at %d: got %v)",
-									ty.name, pat.name, m, K, bound, bad, len(got), at, got[at])
-							}
-						} else if bad != 0 && firstBad < 0 {
-							firstBad = K
-						}
-						if bad == 0 && bound > maxExact {
-							maxExact = bound
-						}
-					}
-					if firstBad < 0 {
-						report = append(report, fmt.Sprintf("m=%d:none", m))
-					} else {
-						report = append(report, fmt.Sprintf("m=%d:K=%d(bound %d)", m, firstBad, int64(firstBad)*int64(m)*int64(m)))
-					}
+					return
 				}
-				t.Logf("%s/%s first inexact K beyond the 2^24 bound: %s", ty.name, pat.name, strings.Join(report, " "))
+				key := fmt.Sprintf("%s m=%d", c.pat, c.m)
+				if _, seen := firstBad[key]; !seen {
+					order = append(order, key)
+					firstBad[key] = "none"
+				}
+				if bad != 0 && firstBad[key] == "none" {
+					firstBad[key] = fmt.Sprintf("K=%d(bound %d)", c.K, c.bound())
+				}
+			})
+			for _, key := range order {
+				t.Logf("%s %s: first inexact K beyond the 2^24 bound: %s", ty.name, key, firstBad[key])
 			}
-			t.Logf("%s: largest K*m^2 observed exact = %d (2^%.2f)", ty.name, maxExact, math.Log2(float64(maxExact)))
 		})
 	}
 }
 
 // TestTheExactnessComparisonCanFail proves the probe is not vacuous: first the
 // comparison itself, then the hardware path with float inputs whose single
-// product (4097^2 = 16785409) needs 25 bits and so cannot be held in FP32.
+// product (4097^2 = 16785409) needs 25 bits and so cannot be held in FP32. The
+// GPU output must be the float32 rounding of the truth (so the kernel really
+// ran and the accumulator rounded) and must differ from the int64 truth.
 func TestTheExactnessComparisonCanFail(t *testing.T) {
 	got := []float32{float32(16777217)} // rounds to 2^24
 	if n, _ := accMismatches(got, []int64{16777217}); n != 1 {
@@ -306,6 +304,11 @@ func TestTheExactnessComparisonCanFail(t *testing.T) {
 	truth := accTruth(a, b, K)
 	if n, _ := accMismatches(got, truth); n == 0 {
 		t.Fatalf("float inputs %d (product above 2^24): the GPU result equals the int64 truth, so the probe cannot see inexactness", m)
+	}
+	for i, g := range got {
+		if want := float32(truth[i]); g != want {
+			t.Fatalf("control entry %d: got %v, want the float32 rounding of the truth %v (kernel did not run, or accumulates differently)", i, g, want)
+		}
 	}
 	t.Logf("control: m=%d K=%d gives %v for truth %d (inexact, as it must be)", m, K, got[0], truth[0])
 }
